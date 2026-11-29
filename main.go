@@ -1,44 +1,29 @@
 package main
 
 import (
-	"encoding/json"
-	"fmt"
+	"log"
 	"os"
-	"os/exec"
 )
 
-type ServerInfo struct {
-	Endpoint string `json:"endpoint"`
-	API      int    `json:"api_revision"`
-}
-
-type Client struct {
-	serverInfo ServerInfo
-}
-
-func ServerStatus() (ServerInfo, error) {
-	out, err := exec.Command("rex", "server", "status", "--json").Output()
-	if err != nil {
-		return ServerInfo{}, err
-	}
-	res := ServerInfo{}
-	_ = json.Unmarshal(out, &res)
-	return res, nil
-}
-
-func NewClient(s ServerInfo) {
-	s.Endpoint
-}
-
-func (client *Client) run() {
-}
-
 func main() {
+	log.SetFlags(0)
+	log.SetPrefix("rex: ")
+
 	serverInfo, err := ServerStatus()
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
+		log.Fatalf("connection to rex server failed, is it running? (%v)", err)
 		os.Exit(1)
 	}
 
-	client := NewClient(serverInfo)
+	client, err := Dial(serverInfo)
+	if err != nil {
+		log.Fatal(err)
+		os.Exit(1)
+	}
+
+	err = client.Run()
+	if err != nil {
+		log.Fatal(err)
+		os.Exit(1)
+	}
 }
