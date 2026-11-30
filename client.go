@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -72,9 +74,23 @@ type sessionListResult struct {
 	Sessions []sessionRef `json:"sessions"`
 }
 
+type attachedSession struct {
+	Session sessionRef  `json:"session"`
+	View    sessionView `json:"view"`
+}
+
 type sessionView struct {
-	Session sessionRef      `json:"session"`
-	View    json.RawMessage `json:"view"`
+	Revision       int             `json:"revision"`
+	SessionID      string          `json:"session_id"`
+	Label          string          `json:"label"`
+	ActiveWindowID string          `json:"active_window_id"`
+	Windows        []sessionWindow `json:"windows"`
+}
+
+type sessionWindow struct {
+	WindowID       string `json:"window_id"`
+	Label          string `json:"label"`
+	FocusedBlockID string `json:"focused_block_id"`
 }
 
 type dataTicketRequest struct {
@@ -103,8 +119,8 @@ type sessionBootstrapResult struct {
 	ClientID         string            `json:"client_id"`
 	ServerStatus     json.RawMessage   `json:"server_status"`
 	AttachAll        sessionListResult `json:"attach_all"`
-	SelectedSession  *sessionView      `json:"selected_session"`
-	AttachedSessions []sessionView     `json:"attached_sessions"`
+	SelectedSession  *attachedSession  `json:"selected_session"`
+	AttachedSessions []attachedSession `json:"attached_sessions"`
 	DataTickets      []dataTicket      `json:"data_tickets"`
 }
 
@@ -217,6 +233,97 @@ func (c *Client) DataConnect(ctx context.Context, p dataConnectParams) (dataConn
 	return res, err
 }
 
+type dataStream struct {
+	conn     *websocket.Conn
+	token    []byte
+	nonce    uint64
+	received int64
+}
+
+func (c *Client) OpenStream(ctx context.Context, ticket, subprotocol string) (*dataStream, error) {
+	raw, err := base64.RawURLEncoding.DecodeString(ticket)
+	if err != nil {
+		return nil, fmt.Errorf("ticket: %w", err)
+	}
+	if len(raw) != 16 {
+		return nil, fmt.Errorf("ticket: %d bytes, want 16", len(raw))
+	}
+
+	conn, err := dialWS(ctx, c.httpClient, "/api/data", subprotocol)
+	if err != nil {
+		return nil, err
+	}
+	conn.SetReadLimit(64 * 1024) // stream chunks go up to 64 KiB
+
+	hello := make([]byte, 17)
+	hello[0] = 0x01
+	copy(hello[1:], raw)
+	if err := conn.Write(ctx, websocket.MessageBinary, hello); err != nil {
+		conn.CloseNow()
+		return nil, fmt.Errorf("hello: %w", err)
+	}
+
+	typ, msg, err := conn.Read(ctx)
+	if err != nil {
+		conn.CloseNow()
+		return nil, fmt.Errorf("welcome: %w", err)
+	}
+	if typ != websocket.MessageBinary {
+		conn.CloseNow()
+		return nil, fmt.Errorf("welcome: got a %v message", typ)
+	}
+	if len(msg) == 2 && msg[0] == 0x82 {
+		conn.CloseNow()
+		return nil, fmt.Errorf("welcome: rejected: %s", rejectReason(msg[1]))
+	}
+	if len(msg) != 32 || msg[0] != 0x81 {
+		conn.CloseNow()
+		return nil, fmt.Errorf("welcome: unexpected message %x", msg)
+	}
+
+	return &dataStream{
+		conn:  conn,
+		token: append([]byte(nil), msg[1:17]...),
+		nonce: binary.LittleEndian.Uint64(msg[24:32]),
+	}, nil
+}
+
+func (s *dataStream) Next(ctx context.Context) ([]byte, error) {
+	typ, msg, err := s.conn.Read(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if typ != websocket.MessageBinary {
+		return nil, fmt.Errorf("stream: got a %v message", typ)
+	}
+	s.received += int64(len(msg))
+	return msg, nil
+}
+
+func (s *dataStream) Close() error {
+	return s.conn.Close(websocket.StatusNormalClosure, "")
+}
+
+func rejectReason(r byte) string {
+	switch r {
+	case 0x01:
+		return "ticket or token unknown, expired, used, or issued to someone else"
+	case 0x02:
+		return "already connected to this block's data source"
+	case 0x03:
+		return "stream not available"
+	case 0x04:
+		return "connection limit reached"
+	case 0x05:
+		return "malformed handshake"
+	case 0x06:
+		return "server error"
+	case 0x07:
+		return "ticket was issued for a different subprotocol"
+	}
+	return fmt.Sprintf("unknown reason 0x%02x", r)
+}
+
 func (c *Client) Run(ctx context.Context) error {
 	var boot sessionBootstrapResult
 	err := c.Call(ctx, "session.bootstrap", sessionBootstrapParams{
@@ -241,5 +348,60 @@ func (c *Client) Run(ctx context.Context) error {
 		log.Println("ticket:", t.BlockID, t.DataRefID, t.Ticket, t.ExpiresInMs)
 	}
 
-	return nil
+	view := boot.SelectedSession.View
+	active := view.activeBlockID()
+	if active == "" {
+		return fmt.Errorf("session.bootstrap: no active block")
+	}
+
+	ticket := ""
+	for _, t := range boot.DataTickets {
+		if t.BlockID == active {
+			ticket = t.Ticket
+			break
+		}
+	}
+	if ticket == "" {
+		res, err := c.DataConnect(ctx, dataConnectParams{
+			SessionID:   boot.SelectedSession.Session.SessionID,
+			BlockID:     active,
+			DataRefID:   "terminal",
+			Subprotocol: "rex.data.terminal.v1",
+		})
+		if err != nil {
+			return fmt.Errorf("data.connect: %w", err)
+		}
+		ticket = res.Ticket
+	}
+
+	stream, err := c.OpenStream(ctx, ticket, "rex.data.terminal.v1")
+	if err != nil {
+		return fmt.Errorf("open stream: %w", err)
+	}
+	defer stream.Close()
+
+	log.Printf("streaming block %s, nonce %d", active, stream.nonce)
+	for {
+		b, err := stream.Next(ctx)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			return err
+		}
+		if len(b) > 40 {
+			b = b[:40]
+		}
+		// log.Printf("stream: %q", b)
+	}
+}
+
+func (view *sessionView) activeBlockID() string {
+	for _, w := range view.Windows {
+		if w.WindowID == view.ActiveWindowID {
+			return w.FocusedBlockID
+		}
+	}
+	// TODO: can nothing be active ?
+	return ""
 }
