@@ -10,12 +10,14 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"os/exec"
 	"strconv"
 	"sync/atomic"
 
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
+	"golang.org/x/term"
 )
 
 type serverInfo struct {
@@ -373,6 +375,14 @@ func (c *Client) Run(ctx context.Context) error {
 		}
 		ticket = res.Ticket
 	}
+
+	// put term in raw state
+	fd := int(os.Stdin.Fd())
+	oldState, err := term.MakeRaw(fd)
+	if err != nil {
+		return err
+	}
+	defer term.Restore(fd, oldState)
 
 	stream, err := c.OpenStream(ctx, ticket, "rex.data.terminal.v1")
 	if err != nil {
