@@ -133,6 +133,12 @@ type dataConnectParams struct {
 	Subprotocol string `json:"subprotocol,omitempty"`
 }
 
+type writeParams struct {
+	SessionID string `json:"session_id"`
+	BlockID   string `json:"block_id"`
+	Args      any    `json:"args"`
+}
+
 type dataConnectResult struct {
 	Ticket      string `json:"ticket"`
 	ExpiresInMs uint32 `json:"expires_in_ms"`
@@ -390,20 +396,41 @@ func (c *Client) Run(ctx context.Context) error {
 	}
 	defer stream.Close()
 
-	log.Printf("streaming block %s, nonce %d", active, stream.nonce)
+	k := make([]byte, 256)
+	// log.Printf("streaming block %s, nonce %d", active, stream.nonce)
 	for {
-		b, err := stream.Next(ctx)
+		n, err := os.Stdin.Read(k)
 		if err != nil {
-			if ctx.Err() != nil {
-				return nil
-			}
 			return err
 		}
-		if len(b) > 40 {
-			b = b[:40]
+		if n > 1 {
+			if k[0] == 0x1c {
+				break
+			}
 		}
+		fmt.Printf("%q\n", k)
+
+		c.Call(ctx, "com.superlogical.terminal.write", writeParams{
+			SessionID: boot.SelectedSession.Session.SessionID,
+			BlockID:   active,
+			Args:      map[string]string{"data": string(k[:n])},
+		}, nil)
+
+		// b, err := stream.Next(ctx)
+		// if err != nil {
+		// 	if ctx.Err() != nil {
+		// 		return nil
+		// 	}
+		// 	return err
+		// }
+		// if len(b) > 40 {
+		// 	b = b[:40]
+		// }
+
 		// log.Printf("stream: %q", b)
 	}
+
+	return nil
 }
 
 func (view *sessionView) activeBlockID() string {
